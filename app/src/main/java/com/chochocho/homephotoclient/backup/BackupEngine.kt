@@ -344,7 +344,6 @@ class BackupEngine private constructor(
             coroutineContext.ensureActive()
             try {
                 val uri = Uri.parse(item.uri)
-                checkUploadCapacity(api.backupCapacity(item.size + 65_536))
                 val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
                 val filePart = MultipartBody.Part.createFormData(
                     "file", item.displayName,
