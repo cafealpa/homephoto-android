@@ -34,7 +34,7 @@ class BackupDbTest {
         db.upsertScanned(listOf(first, second))
         assertTrue(db.itemsToHash().isEmpty())
         assertEquals(2, db.itemsWithStatus("SERVER_QUEUED").size)
-        db.upsertScanned(listOf(first.copy(mediaGeneration = 11)))
+        db.upsertScanned(listOf(first.copy(mediaGeneration = 11), second))
         assertEquals("a", db.itemsToHash().single().uri)
         assertEquals(1, db.counts()["NEW"])
         db.requireRehash("a", "temporarily unavailable")
@@ -45,6 +45,25 @@ class BackupDbTest {
         assertEquals("edited", db.uploadGroups().single().single().hash)
         db.upsertScanned(listOf(second.copy(size = 200)))
         assertEquals("b", db.itemsToHash().single().uri)
+    }
+
+    @Test fun partialAccessLimitsEveryBackupStageAndPreservesHiddenHistory() {
+        val second = first.copy(uri = "b")
+        val third = first.copy(uri = "c")
+        db.upsertScanned(listOf(first, second, third))
+        db.updateHash("a", "shared")
+        db.updateHash("b", "shared")
+        db.upsertScanned(listOf(first))
+        assertTrue(db.itemsToHash().isEmpty())
+        assertEquals(mapOf("shared" to true), db.pendingByHashForServerCheck())
+        assertEquals(listOf("a"), db.uploadGroups().single().map { it.uri })
+        db.markUploadedByHashes(listOf("shared"))
+        assertEquals(mapOf("UPLOADED" to 1), db.counts())
+        db.upsertScanned(emptyList())
+        assertTrue(db.counts().isEmpty())
+        assertTrue(db.pendingByHashForServerCheck().isEmpty())
+        db.upsertScanned(listOf(first, second, third))
+        assertEquals(mapOf("UPLOADED" to 1, "HASHED" to 1, "NEW" to 1), db.counts())
     }
 
     @Test fun v2RowsAreVerifiedAndSkippedAndRestoreIntentSurvive() {

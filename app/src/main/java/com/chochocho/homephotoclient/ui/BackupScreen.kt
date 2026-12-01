@@ -1,7 +1,7 @@
 package com.chochocho.homephotoclient.ui
 
 import android.Manifest
-import android.content.pm.PackageManager
+import androidx.compose.runtime.DisposableEffect
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -40,7 +40,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.chochocho.homephotoclient.data.MediaAccess
 import coil.compose.AsyncImage
 import com.chochocho.homephotoclient.backup.BackupEngine
 import com.chochocho.homephotoclient.backup.BackupState
@@ -54,7 +57,10 @@ import com.chochocho.homephotoclient.data.local.LocalAsset
 import kotlinx.coroutines.delay
 
 private fun requiredPermissions(): Array<String> =
-    if (Build.VERSION.SDK_INT >= 33) {
+    if (Build.VERSION.SDK_INT >= 34) {
+        arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED, Manifest.permission.ACCESS_MEDIA_LOCATION)
+    } else if (Build.VERSION.SDK_INT >= 33) {
         arrayOf(
             Manifest.permission.READ_MEDIA_IMAGES,
             Manifest.permission.READ_MEDIA_VIDEO,
@@ -70,16 +76,18 @@ private fun requiredPermissions(): Array<String> =
 @Composable
 fun BackupScreen(engine: BackupEngine) {
     val context = LocalContext.current
-    var granted by remember {
-        mutableStateOf(
-            requiredPermissions().all {
-                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-            }
-        )
+    var access by remember { mutableStateOf(MediaAccess.current(context)) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) access = MediaAccess.current(context)
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
-    val launcher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { result -> granted = result.values.all { it } }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        access = MediaAccess.current(context)
+    }
 
     val state by engine.state.collectAsState()
     val counts by engine.counts.collectAsState()
@@ -114,15 +122,22 @@ fun BackupScreen(engine: BackupEngine) {
     ) {
         Text("백업", style = MaterialTheme.typography.headlineSmall)
 
-        if (!granted) {
-            SummaryRow("사진·동영상을 읽으려면 권한이 필요합니다.")
+        val permissionMessage = access.permissionMessage
+        if (permissionMessage != null) {
+            SummaryRow(permissionMessage)
             PrimaryActionButton("권한 허용", onClick = { launcher.launch(requiredPermissions()) })
             return@Column
+        }
+        if (access.full) {
+            SummaryRow("백업 범위 · DCIM의 모든 사진과 동영상")
+        } else {
+            SummaryRow("일부 접근 · DCIM에서 읽기를 허용한 사진과 동영상만 백업합니다.")
+            SecondaryActionButton("백업할 사진·동영상 다시 선택", onClick = { launcher.launch(requiredPermissions()) })
         }
 
         HomePhotoCard(verticalGap = 4.dp) {
             val total = counts.values.sum()
-            SummaryRow("발견된 파일: ${total}개")
+            SummaryRow("마지막 스캔에서 발견된 파일: ${total}개")
             SummaryRow("백업 완료: ${counts["UPLOADED"] ?: 0}개")
             if ((counts["SERVER_QUEUED"] ?: 0) > 0) {
                 SummaryRow("서버 수신 완료 · 원본 저장 대기: ${counts["SERVER_QUEUED"]}개")

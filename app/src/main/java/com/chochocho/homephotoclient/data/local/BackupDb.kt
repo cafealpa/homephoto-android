@@ -29,7 +29,7 @@ data class FailureEntry(
  * 업로드 상태 추적용 로컬 DB.
  * Room 대신 직접 구현 — 테이블 하나에 코드 생성기(KSP) 의존을 더할 이유가 없다.
  */
-class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(context, name, null, 3) {
+class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(context, name, null, 4) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -42,6 +42,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
               modified_at  INTEGER,
               media_generation INTEGER,
               needs_hash   INTEGER NOT NULL DEFAULT 0,
+              in_scope     INTEGER NOT NULL DEFAULT 1,
               hash         TEXT,
               status       TEXT NOT NULL DEFAULT 'NEW',
               error        TEXT
@@ -61,6 +62,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
             db.execSQL("ALTER TABLE local_assets ADD COLUMN media_generation INTEGER DEFAULT -1")
             db.execSQL("ALTER TABLE local_assets ADD COLUMN needs_hash INTEGER NOT NULL DEFAULT 0")
         }
+        if (oldVersion < 4) db.execSQL("ALTER TABLE local_assets ADD COLUMN in_scope INTEGER NOT NULL DEFAULT 1")
     }
 
     private fun createFailureLog(db: SQLiteDatabase) {
@@ -123,20 +125,33 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
 
     // ---- 자산 상태 ----
 
-    /** 기존 해시는 새 내용을 검증한 뒤에만 대조·전송에 사용한다. */
+    /** MediaStore에서 이번에 읽을 수 있는 DCIM 목록. 범위를 벗어난 URI의 백업 이력은 보존한다. */
     fun upsertScanned(items: List<LocalAsset>) {
+        val visible = items.mapTo(HashSet()) { it.uri }
         val db = writableDatabase
         db.beginTransaction()
         try {
+            val hidden = db.rawQuery("SELECT uri FROM local_assets WHERE in_scope=1", null).use { rows ->
+                buildList {
+                    while (rows.moveToNext()) {
+                        val uri = rows.getString(0)
+                        if (uri !in visible) add(uri)
+                    }
+                }
+            }
+            for (chunk in hidden.chunked(500)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                db.execSQL("UPDATE local_assets SET in_scope=0 WHERE uri IN ($placeholders)", chunk.toTypedArray())
+            }
             for (item in items) {
                 db.execSQL("""
                     INSERT INTO local_assets(uri,display_name,size,mtime,modified_at,media_generation)
                     VALUES(?,?,?,?,?,?)
-                    ON CONFLICT(uri) DO UPDATE SET display_name=excluded.display_name, size=excluded.size,
+                    ON CONFLICT(uri) DO UPDATE SET in_scope=1, display_name=excluded.display_name, size=excluded.size,
                         mtime=excluded.mtime, modified_at=excluded.modified_at, media_generation=excluded.media_generation,
                         needs_hash=(needs_hash OR size!=excluded.size OR modified_at IS NOT excluded.modified_at
                             OR media_generation IS NOT excluded.media_generation)
-                    WHERE display_name!=excluded.display_name OR size!=excluded.size OR mtime IS NOT excluded.mtime
+                    WHERE in_scope=0 OR display_name!=excluded.display_name OR size!=excluded.size OR mtime IS NOT excluded.mtime
                         OR modified_at IS NOT excluded.modified_at OR media_generation IS NOT excluded.media_generation
                 """.trimIndent(), arrayOf<Any?>(item.uri, item.displayName, item.size, item.mtime, item.modifiedAt, item.mediaGeneration))
             }
@@ -156,7 +171,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
 
     fun pendingByHashForServerCheck(): Map<String, Boolean> = readableDatabase.rawQuery(
         """SELECT hash, MAX(status IN ('HASHED','FAILED')) FROM local_assets
-            WHERE needs_hash=0 AND hash IS NOT NULL
+            WHERE in_scope=1 AND needs_hash=0 AND hash IS NOT NULL
             AND status IN ('HASHED','FAILED','UPLOADED','SKIPPED','SERVER_QUEUED') GROUP BY hash""", null,
     ).use { cursor ->
         buildMap {
@@ -169,7 +184,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
 
     private fun items(where: String, args: Array<out String>): List<LocalAsset> =
         readableDatabase.rawQuery(
-            "SELECT uri, display_name, size, mtime, hash, status, error, modified_at, media_generation FROM local_assets WHERE $where ORDER BY mtime DESC",
+            "SELECT uri, display_name, size, mtime, hash, status, error, modified_at, media_generation FROM local_assets WHERE in_scope=1 AND ($where) ORDER BY mtime DESC",
             args,
         ).use { cursor ->
             buildList {
@@ -227,7 +242,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
             for (chunk in hashes.chunked(500)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 db.execSQL(
-                    "UPDATE local_assets SET status = 'SKIPPED', error = NULL WHERE needs_hash=0 AND hash IN ($placeholders) AND status NOT IN ('RESTORE','SKIPPED')",
+                    "UPDATE local_assets SET status = 'SKIPPED', error = NULL WHERE in_scope=1 AND needs_hash=0 AND hash IN ($placeholders) AND status NOT IN ('RESTORE','SKIPPED')",
                     chunk.toTypedArray(),
                 )
             }
@@ -246,7 +261,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
             for (chunk in uris.chunked(500)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 db.execSQL(
-                    "UPDATE local_assets SET status = 'RESTORE', error = NULL WHERE uri IN ($placeholders)",
+                    "UPDATE local_assets SET status = 'RESTORE', error = NULL WHERE in_scope=1 AND uri IN ($placeholders)",
                     chunk.toTypedArray(),
                 )
             }
@@ -265,7 +280,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
             for (chunk in hashes.chunked(500)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 db.execSQL(
-                    "UPDATE local_assets SET status = 'HASHED', error = NULL WHERE needs_hash=0 AND status IN ('UPLOADED', 'SERVER_QUEUED') AND hash IN ($placeholders)",
+                    "UPDATE local_assets SET status = 'HASHED', error = NULL WHERE in_scope=1 AND needs_hash=0 AND status IN ('UPLOADED', 'SERVER_QUEUED') AND hash IN ($placeholders)",
                     chunk.toTypedArray(),
                 )
             }
@@ -284,7 +299,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
             for (chunk in hashes.chunked(500)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 db.execSQL(
-                    "UPDATE local_assets SET status = ?, error = NULL WHERE needs_hash=0 AND (status != ? OR error IS NOT NULL) AND hash IN ($placeholders)",
+                    "UPDATE local_assets SET status = ?, error = NULL WHERE in_scope=1 AND needs_hash=0 AND (status != ? OR error IS NOT NULL) AND hash IN ($placeholders)",
                     (listOf(status, status) + chunk).toTypedArray(),
                 )
             }
@@ -302,7 +317,7 @@ class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(
     fun counts(): Map<String, Int> =
         readableDatabase.rawQuery(
             """SELECT CASE WHEN needs_hash=1 AND status IN ('UPLOADED','SERVER_QUEUED') THEN 'NEW'
-                ELSE status END AS shown_status, COUNT(*) FROM local_assets GROUP BY shown_status""", null,
+                ELSE status END AS shown_status, COUNT(*) FROM local_assets WHERE in_scope=1 GROUP BY shown_status""", null,
         ).use { cursor ->
             buildMap {
                 while (cursor.moveToNext()) put(cursor.getString(0), cursor.getInt(1))

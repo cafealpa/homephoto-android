@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import com.chochocho.homephotoclient.data.CheckRequest
 import com.chochocho.homephotoclient.data.HomePhotoApi
 import com.chochocho.homephotoclient.data.local.LocalAsset
+import com.chochocho.homephotoclient.data.MediaAccess
 import com.chochocho.homephotoclient.data.MediaScanner
 import com.chochocho.homephotoclient.data.SettingsRepository
 import com.chochocho.homephotoclient.data.local.BackupDb
@@ -70,15 +71,15 @@ sealed interface BackupState {
         val elapsedMillis: Long = 0L,
         val serverQueued: Int = 0,
     ) : BackupState
-    data class Error(val message: String) : BackupState
+    data class Error(val message: String, val retryable: Boolean = true) : BackupState
     data class WaitingForStorage(val message: String) : BackupState
 }
 
-class BackupEngine private constructor(
+class BackupEngine internal constructor(
     private val context: Context,
     private val settings: SettingsRepository,
+    private val db: BackupDb = BackupDb(context),
 ) {
-    private val db = BackupDb(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
     private val mutex = Mutex() // 수동 백업과 자동(WorkManager) 백업의 동시 실행 방지
@@ -150,16 +151,21 @@ class BackupEngine private constructor(
     private suspend fun runBackup(): BackupState {
         val runStart = System.currentTimeMillis()
         try {
+            val access = MediaAccess.current(context)
+            access.permissionMessage?.let { message ->
+                return BackupState.Error(message, retryable = false).also { _state.value = it }
+            }
             val cfg = settings.settings.first()
             val deviceId = settings.ensureDeviceId()
             val api = settings.createApi(cfg, deviceId)
 
             // 1. MediaStore 스캔
             _state.value = BackupState.Working("스캔", 0, 0, null, startedAtMillis = runStart)
-            db.upsertScanned(MediaScanner.scanDcim(context))
+            db.upsertScanned(MediaScanner.scanDcim(context, access))
             _counts.value = db.counts()
 
             // 2. 해시 계산 (신규 파일 + 이전에 해시 실패한 파일)
+            var hashFailures = 0
             val toHash = db.itemsToHash()
             toHash.forEachIndexed { i, item ->
                 coroutineContext.ensureActive()
@@ -170,6 +176,7 @@ class BackupEngine private constructor(
                     throw e // 취소는 실패가 아니다 — 상태를 건드리지 않고 그대로 전파
                 } catch (e: Exception) {
                     val reason = "파일을 읽을 수 없음: ${e.message ?: e.javaClass.simpleName}"
+                    hashFailures++
                     db.requireRehash(item.uri, reason)
                     recordFailure(item.displayName, "해시", reason)
                 }
@@ -209,7 +216,7 @@ class BackupEngine private constructor(
             val toUpload = db.uploadGroups()
             if (toUpload.isNotEmpty()) checkUploadCapacity(api.backupCapacity(0))
             val uploaded = java.util.concurrent.atomic.AtomicInteger(0)
-            val failed = java.util.concurrent.atomic.AtomicInteger(0)
+            val failed = java.util.concurrent.atomic.AtomicInteger(hashFailures)
             val progressLock = Any()
             val active = linkedMapOf<String, String>()
             var completed = 0

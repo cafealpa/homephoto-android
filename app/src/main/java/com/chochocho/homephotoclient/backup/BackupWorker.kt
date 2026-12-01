@@ -42,10 +42,14 @@ class BackupWorker(appContext: Context, params: WorkerParameters) :
             try {
                 when (val result = engine.runBackupOnce()) {
                     is BackupState.Done -> {
-                        if (result.failed > 0 && runAttemptCount < 2) Result.retry() else Result.success()
+                        when {
+                            result.failed == 0 -> Result.success()
+                            runAttemptCount < 2 -> Result.retry()
+                            else -> Result.failure()
+                        }
                     }
                     is BackupState.WaitingForStorage -> Result.retry()
-                    is BackupState.Error -> if (inputData.getBoolean("storageWait", false) || runAttemptCount < 2) Result.retry() else Result.failure()
+                    is BackupState.Error -> if (result.retryable && (inputData.getBoolean("storageWait", false) || runAttemptCount < 2)) Result.retry() else Result.failure()
                     else -> Result.success()
                 }
             } finally {

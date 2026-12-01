@@ -1,17 +1,46 @@
 package com.chochocho.homephotoclient.data
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.MediaStore
 import com.chochocho.homephotoclient.data.local.LocalAsset
+import java.io.IOException
+
+internal data class MediaAccess(val allImages: Boolean, val allVideos: Boolean, val selected: Boolean, val location: Boolean) {
+    val full get() = allImages && allVideos
+    val readable get() = allImages || allVideos || selected
+
+    val permissionMessage: String? get() = when {
+        !readable -> "백업할 사진과 동영상의 읽기 권한이 필요합니다."
+        !location -> "사진의 원본 위치 정보를 보존하려면 미디어 위치 권한이 필요합니다."
+        else -> null
+    }
+
+    companion object {
+        fun current(context: Context): MediaAccess {
+            fun granted(permission: String) = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+            val location = granted(Manifest.permission.ACCESS_MEDIA_LOCATION)
+            if (Build.VERSION.SDK_INT < 33) {
+                val storage = granted(Manifest.permission.READ_EXTERNAL_STORAGE)
+                return MediaAccess(storage, storage, false, location)
+            }
+            return MediaAccess(granted(Manifest.permission.READ_MEDIA_IMAGES), granted(Manifest.permission.READ_MEDIA_VIDEO),
+                Build.VERSION.SDK_INT >= 34 && granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED), location)
+        }
+    }
+}
 
 /** MediaStore에서 백업 대상 파일을 나열한다. 기본 범위: DCIM (카메라 사진·동영상). */
 object MediaScanner {
 
-    fun scanDcim(context: Context): List<LocalAsset> =
-        scan(context, MediaStore.Images.Media.EXTERNAL_CONTENT_URI) +
-            scan(context, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+    internal fun scanDcim(context: Context, access: MediaAccess): List<LocalAsset> = buildList {
+        if (access.allImages || access.selected) addAll(scan(context, MediaStore.Images.Media.EXTERNAL_CONTENT_URI))
+        if (access.allVideos || access.selected) addAll(scan(context, MediaStore.Video.Media.EXTERNAL_CONTENT_URI))
+    }
 
     private fun scan(context: Context, collection: Uri): List<LocalAsset> {
         val projection = arrayOf(
@@ -28,7 +57,7 @@ object MediaScanner {
             "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
             arrayOf("DCIM/%"),
             null,
-        ) ?: return emptyList()
+        ) ?: throw IOException("DCIM 미디어 목록을 읽을 수 없습니다.")
 
         return cursor.use {
             val idCol = it.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
