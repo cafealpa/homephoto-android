@@ -20,6 +20,7 @@ object MediaScanner {
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.DATE_TAKEN,
             MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.GENERATION_MODIFIED,
         )
         val cursor = context.contentResolver.query(
             collection,
@@ -35,16 +36,17 @@ object MediaScanner {
             val sizeCol = it.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
             val takenCol = it.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
             val modifiedCol = it.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+            val generationCol = it.getColumnIndexOrThrow(MediaStore.MediaColumns.GENERATION_MODIFIED)
             buildList {
                 while (it.moveToNext()) {
                     val name = it.getString(nameCol) ?: continue
                     val size = it.getLong(sizeCol)
                     if (size <= 0) continue
                     // 촬영시각(ms) 우선, 없으면 파일 수정시각(s → ms)
+                    val modifiedAt = if (it.isNull(modifiedCol)) null else it.getLong(modifiedCol) * 1000
                     val mtime = when {
                         !it.isNull(takenCol) && it.getLong(takenCol) > 0 -> it.getLong(takenCol)
-                        !it.isNull(modifiedCol) && it.getLong(modifiedCol) > 0 -> it.getLong(modifiedCol) * 1000
-                        else -> null
+                        else -> modifiedAt?.takeIf { value -> value > 0 }
                     }
                     add(
                         LocalAsset(
@@ -52,6 +54,8 @@ object MediaScanner {
                             displayName = name,
                             size = size,
                             mtime = mtime,
+                            modifiedAt = modifiedAt,
+                            mediaGeneration = if (it.isNull(generationCol)) null else it.getLong(generationCol),
                             hash = null,
                             status = "NEW",
                             error = null,

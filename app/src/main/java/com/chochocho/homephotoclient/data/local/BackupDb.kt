@@ -1,6 +1,5 @@
 package com.chochocho.homephotoclient.data.local
 
-import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
@@ -13,6 +12,8 @@ data class LocalAsset(
     val hash: String?,
     val status: String,       // NEW | HASHED | SERVER_QUEUED | UPLOADED | FAILED | SKIPPED | RESTORE
     val error: String?,
+    val modifiedAt: Long? = null,
+    val mediaGeneration: Long? = null,
 )
 
 /** 백업 실패 이력 한 건. 어떤 파일이 어느 단계에서 왜 실패했는지 남긴다. */
@@ -28,7 +29,7 @@ data class FailureEntry(
  * 업로드 상태 추적용 로컬 DB.
  * Room 대신 직접 구현 — 테이블 하나에 코드 생성기(KSP) 의존을 더할 이유가 없다.
  */
-class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 2) {
+class BackupDb(context: Context, name: String = "backup.db") : SQLiteOpenHelper(context, name, null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -38,6 +39,9 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
               display_name TEXT NOT NULL,
               size         INTEGER NOT NULL,
               mtime        INTEGER,
+              modified_at  INTEGER,
+              media_generation INTEGER,
+              needs_hash   INTEGER NOT NULL DEFAULT 0,
               hash         TEXT,
               status       TEXT NOT NULL DEFAULT 'NEW',
               error        TEXT
@@ -51,6 +55,12 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createFailureLog(db)
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE local_assets ADD COLUMN modified_at INTEGER")
+            // 기존 행은 변경 번호가 없는 미디어도 다음 스캔에서 한 번 검증한다.
+            db.execSQL("ALTER TABLE local_assets ADD COLUMN media_generation INTEGER DEFAULT -1")
+            db.execSQL("ALTER TABLE local_assets ADD COLUMN needs_hash INTEGER NOT NULL DEFAULT 0")
+        }
     }
 
     private fun createFailureLog(db: SQLiteDatabase) {
@@ -113,20 +123,22 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
 
     // ---- 자산 상태 ----
 
-    /** 스캔 결과 반영. 이미 아는 uri는 건드리지 않는다. */
+    /** 기존 해시는 새 내용을 검증한 뒤에만 대조·전송에 사용한다. */
     fun upsertScanned(items: List<LocalAsset>) {
         val db = writableDatabase
         db.beginTransaction()
         try {
             for (item in items) {
-                val values = ContentValues().apply {
-                    put("uri", item.uri)
-                    put("display_name", item.displayName)
-                    put("size", item.size)
-                    put("mtime", item.mtime)
-                    put("status", "NEW")
-                }
-                db.insertWithOnConflict("local_assets", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                db.execSQL("""
+                    INSERT INTO local_assets(uri,display_name,size,mtime,modified_at,media_generation)
+                    VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(uri) DO UPDATE SET display_name=excluded.display_name, size=excluded.size,
+                        mtime=excluded.mtime, modified_at=excluded.modified_at, media_generation=excluded.media_generation,
+                        needs_hash=(needs_hash OR size!=excluded.size OR modified_at IS NOT excluded.modified_at
+                            OR media_generation IS NOT excluded.media_generation)
+                    WHERE display_name!=excluded.display_name OR size!=excluded.size OR mtime IS NOT excluded.mtime
+                        OR modified_at IS NOT excluded.modified_at OR media_generation IS NOT excluded.media_generation
+                """.trimIndent(), arrayOf<Any?>(item.uri, item.displayName, item.size, item.mtime, item.modifiedAt, item.mediaGeneration))
             }
             db.setTransactionSuccessful()
         } finally {
@@ -134,11 +146,31 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
         }
     }
 
+    fun itemsToHash(): List<LocalAsset> =
+        items("needs_hash=1 OR status='NEW' OR (status='FAILED' AND hash IS NULL)", emptyArray())
+
     fun itemsWithStatus(vararg statuses: String): List<LocalAsset> {
         val placeholders = statuses.joinToString(",") { "?" }
-        return readableDatabase.rawQuery(
-            "SELECT uri, display_name, size, mtime, hash, status, error FROM local_assets WHERE status IN ($placeholders) ORDER BY mtime DESC",
-            statuses,
+        return items("needs_hash=0 AND status IN ($placeholders)", statuses)
+    }
+
+    fun pendingByHashForServerCheck(): Map<String, Boolean> = readableDatabase.rawQuery(
+        """SELECT hash, MAX(status IN ('HASHED','FAILED')) FROM local_assets
+            WHERE needs_hash=0 AND hash IS NOT NULL
+            AND status IN ('HASHED','FAILED','UPLOADED','SKIPPED','SERVER_QUEUED') GROUP BY hash""", null,
+    ).use { cursor ->
+        buildMap {
+            while (cursor.moveToNext()) put(cursor.getString(0), cursor.getInt(1) != 0)
+        }
+    }
+
+    fun uploadGroups(): List<List<LocalAsset>> = itemsWithStatus("HASHED", "FAILED", "RESTORE")
+        .filter { it.hash != null }.groupBy { it.hash!! }.values.toList()
+
+    private fun items(where: String, args: Array<out String>): List<LocalAsset> =
+        readableDatabase.rawQuery(
+            "SELECT uri, display_name, size, mtime, hash, status, error, modified_at, media_generation FROM local_assets WHERE $where ORDER BY mtime DESC",
+            args,
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
@@ -151,17 +183,20 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
                             hash = cursor.getString(4),
                             status = cursor.getString(5),
                             error = cursor.getString(6),
+                            modifiedAt = if (cursor.isNull(7)) null else cursor.getLong(7),
+                            mediaGeneration = if (cursor.isNull(8)) null else cursor.getLong(8),
                         )
                     )
                 }
             }
         }
-    }
 
     fun updateHash(uri: String, hash: String) {
         writableDatabase.execSQL(
-            "UPDATE local_assets SET hash = ?, status = 'HASHED' WHERE uri = ?",
-            arrayOf(hash, uri),
+            """UPDATE local_assets SET status=CASE
+                WHEN hash=? AND status IN ('UPLOADED','SERVER_QUEUED','SKIPPED','RESTORE') THEN status ELSE 'HASHED' END,
+                hash=?, needs_hash=0, error=NULL WHERE uri=?""",
+            arrayOf(hash, hash, uri),
         )
     }
 
@@ -172,13 +207,11 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
         )
     }
 
-    /**
-     * 해시 계산 단계에서 실패한 건(hash 없음)을 NEW로 되돌려 다음 실행에서 재시도되게 한다.
-     * 해시 없는 FAILED는 업로드 대상 조회(hash != null 필터)에도 걸리지 않아 이 경로가 유일한 복구 수단이다.
-     */
-    fun revertHashFailures() {
+    fun requireRehash(uri: String, reason: String) {
         writableDatabase.execSQL(
-            "UPDATE local_assets SET status = 'NEW', error = NULL WHERE status = 'FAILED' AND hash IS NULL"
+            """UPDATE local_assets SET needs_hash=1, error=?,
+                status=CASE WHEN status IN ('RESTORE','SKIPPED') THEN status ELSE 'FAILED' END WHERE uri=?""",
+            arrayOf(reason, uri),
         )
     }
 
@@ -194,7 +227,7 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
             for (chunk in hashes.chunked(500)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 db.execSQL(
-                    "UPDATE local_assets SET status = 'SKIPPED', error = NULL WHERE hash IN ($placeholders) AND status != 'RESTORE'",
+                    "UPDATE local_assets SET status = 'SKIPPED', error = NULL WHERE needs_hash=0 AND hash IN ($placeholders) AND status NOT IN ('RESTORE','SKIPPED')",
                     chunk.toTypedArray(),
                 )
             }
@@ -232,7 +265,7 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
             for (chunk in hashes.chunked(500)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 db.execSQL(
-                    "UPDATE local_assets SET status = 'HASHED', error = NULL WHERE status IN ('UPLOADED', 'SERVER_QUEUED') AND hash IN ($placeholders)",
+                    "UPDATE local_assets SET status = 'HASHED', error = NULL WHERE needs_hash=0 AND status IN ('UPLOADED', 'SERVER_QUEUED') AND hash IN ($placeholders)",
                     chunk.toTypedArray(),
                 )
             }
@@ -251,8 +284,8 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
             for (chunk in hashes.chunked(500)) {
                 val placeholders = chunk.joinToString(",") { "?" }
                 db.execSQL(
-                    "UPDATE local_assets SET status = ?, error = NULL WHERE hash IN ($placeholders)",
-                    (listOf(status) + chunk).toTypedArray(),
+                    "UPDATE local_assets SET status = ?, error = NULL WHERE needs_hash=0 AND (status != ? OR error IS NOT NULL) AND hash IN ($placeholders)",
+                    (listOf(status, status) + chunk).toTypedArray(),
                 )
             }
             db.setTransactionSuccessful()
@@ -268,7 +301,8 @@ class BackupDb(context: Context) : SQLiteOpenHelper(context, "backup.db", null, 
 
     fun counts(): Map<String, Int> =
         readableDatabase.rawQuery(
-            "SELECT status, COUNT(*) FROM local_assets GROUP BY status", null,
+            """SELECT CASE WHEN needs_hash=1 AND status IN ('UPLOADED','SERVER_QUEUED') THEN 'NEW'
+                ELSE status END AS shown_status, COUNT(*) FROM local_assets GROUP BY shown_status""", null,
         ).use { cursor ->
             buildMap {
                 while (cursor.moveToNext()) put(cursor.getString(0), cursor.getInt(1))

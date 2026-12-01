@@ -8,6 +8,8 @@ import android.net.Uri
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.chochocho.homephotoclient.data.CheckRequest
+import com.chochocho.homephotoclient.data.HomePhotoApi
+import com.chochocho.homephotoclient.data.local.LocalAsset
 import com.chochocho.homephotoclient.data.MediaScanner
 import com.chochocho.homephotoclient.data.SettingsRepository
 import com.chochocho.homephotoclient.data.local.BackupDb
@@ -32,6 +34,7 @@ import okhttp3.MultipartBody
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
@@ -157,8 +160,7 @@ class BackupEngine private constructor(
             _counts.value = db.counts()
 
             // 2. 해시 계산 (신규 파일 + 이전에 해시 실패한 파일)
-            db.revertHashFailures()
-            val toHash = db.itemsWithStatus("NEW")
+            val toHash = db.itemsToHash()
             toHash.forEachIndexed { i, item ->
                 coroutineContext.ensureActive()
                 _state.value = BackupState.Working("해시 계산", i + 1, toHash.size, item.displayName, startedAtMillis = runStart)
@@ -168,7 +170,7 @@ class BackupEngine private constructor(
                     throw e // 취소는 실패가 아니다 — 상태를 건드리지 않고 그대로 전파
                 } catch (e: Exception) {
                     val reason = "파일을 읽을 수 없음: ${e.message ?: e.javaClass.simpleName}"
-                    db.updateStatus(item.uri, "FAILED", reason)
+                    db.requireRehash(item.uri, reason)
                     recordFailure(item.displayName, "해시", reason)
                 }
             }
@@ -178,14 +180,12 @@ class BackupEngine private constructor(
             //    서버에 이미 있는 건 업로드 없이 완료 처리하고,
             //    서버에서 사라진 건(서버 데이터 유실/이전) 재업로드 대기로 되돌린다.
             _state.value = BackupState.Working("서버 대조", 0, 0, null, startedAtMillis = runStart)
-            val pendingHashes = db.itemsWithStatus("HASHED", "FAILED").mapNotNull { it.hash }.toSet()
-            val candidates = db.itemsWithStatus("HASHED", "FAILED", "UPLOADED", "SKIPPED", "SERVER_QUEUED")
-                .mapNotNull { it.hash }.distinct()
+            val pendingByHash = db.pendingByHashForServerCheck()
             val onServer = mutableSetOf<String>()
             val missingOnServer = mutableSetOf<String>()
             val deletedOnServer = mutableSetOf<String>()
             val queuedOnServer = mutableSetOf<String>()
-            candidates.chunked(500).forEach { chunk ->
+            pendingByHash.keys.chunked(500).forEach { chunk ->
                 coroutineContext.ensureActive()
                 val response = api.check(CheckRequest(chunk))
                 val missing = response.missing.toSet()
@@ -202,11 +202,11 @@ class BackupEngine private constructor(
             db.markSkippedByHashes(deletedOnServer)
             db.revertToHashedByHashes(missingOnServer)
             // 완료 요약의 "서버에 이미 있음"은 이번에 새로 확인된(업로드 대기였던) 것만 센다
-            val skippedThisRun = onServer.count { it in pendingHashes }
+            val skippedThisRun = onServer.count { pendingByHash[it] == true }
             _counts.value = db.counts()
 
             // 4. 업로드 (RESTORE = 서버에서 삭제됐지만 사용자가 다시 올리기로 한 항목)
-            val toUpload = db.itemsWithStatus("HASHED", "FAILED", "RESTORE").filter { it.hash != null }
+            val toUpload = db.uploadGroups()
             if (toUpload.isNotEmpty()) checkUploadCapacity(api.backupCapacity(0))
             val uploaded = java.util.concurrent.atomic.AtomicInteger(0)
             val failed = java.util.concurrent.atomic.AtomicInteger(0)
@@ -228,60 +228,30 @@ class BackupEngine private constructor(
                     speedNow(), startedAtMillis = runStart,
                 )
             }
-            parallelUploads(toUpload) { item ->
-                coroutineContext.ensureActive()
-                synchronized(progressLock) {
-                    active[item.uri] = item.displayName
-                    publishProgress()
-                }
-                try {
-                    // 전송 중에도 0.5초마다 속도를 갱신한다 (대용량 동영상 대비)
-                    val response = uploadWithRetry(api, item) { chunkBytes ->
+            parallelUploads(toUpload) { copies ->
+                val hash = copies.first().hash!!
+                val result = copies.firstNotNullOfOrNull { item ->
+                    coroutineContext.ensureActive()
+                    synchronized(progressLock) {
+                        active[hash] = item.displayName
+                        publishProgress()
+                    }
+                    uploadCopy(api, item) { chunkBytes ->
                         bytesSent.addAndGet(chunkBytes)
                         val now = System.currentTimeMillis()
                         val last = lastSpeedPush.get()
                         if (now - last > 500 && lastSpeedPush.compareAndSet(last, now)) {
-                            synchronized(progressLock) {
-                                if (item.uri in active) publishProgress()
-                            }
+                            synchronized(progressLock) { publishProgress() }
                         }
                     }
-                    coroutineContext.ensureActive()
-                    when (response.code()) {
-                        507 -> throw ServerStorageWait("서버 공간 확보 대기 중입니다. 공간이 확보되면 자동으로 다시 시도합니다.")
-                        202 -> db.updateStatus(item.uri, "SERVER_QUEUED")
-                        201, 409 -> { db.updateStatus(item.uri, "UPLOADED"); uploaded.incrementAndGet() }
-                        400 -> {
-                            // 해시 불일치 — 저장된 해시가 낡았을 가능성(예: GPS 보존 변경 전 계산).
-                            // NEW로 되돌려 다음 실행에서 해시를 재계산하게 한다.
-                            val reason = "해시 재계산 예정 (서버와 불일치)"
-                            db.updateStatus(item.uri, "NEW", reason)
-                            recordFailure(item.displayName, "업로드", "$reason — ${serverErrorMessage(response)}")
-                            failed.incrementAndGet()
-                        }
-                        else -> {
-                            val reason = serverErrorMessage(response)
-                            db.updateStatus(item.uri, "FAILED", reason)
-                            recordFailure(item.displayName, "업로드", reason)
-                            failed.incrementAndGet()
-                        }
-                    }
-                } catch (e: ServerStorageWait) {
-                    throw e // 다른 병렬 업로드도 취소하고 파일 상태는 대기로 유지한다.
-                } catch (e: CancellationException) {
-                    throw e // 취소는 실패가 아니다
-                } catch (e: Exception) {
-                    coroutineContext.ensureActive()
-                    // 친절한 설명 + 원래 예외 메시지 (원인 추적용)
-                    val detail = e.message?.take(200) ?: e.javaClass.simpleName
-                    val reason = "${e.toFriendlyMessage()} ($detail)"
-                    db.updateStatus(item.uri, "FAILED", reason)
-                    recordFailure(item.displayName, "업로드", reason)
-                    failed.incrementAndGet()
-                } finally {
-                    synchronized(progressLock) { active.remove(item.uri) }
+                }
+                val status = result?.status
+                if (status == null) failed.incrementAndGet() else {
+                    db.markUploadedByHashes(listOf(hash), status)
+                    if (result == UploadResult.STORED) uploaded.incrementAndGet()
                 }
                 synchronized(progressLock) {
+                    active.remove(hash)
                     completed++
                     if (completed % 10 == 0) _counts.value = db.counts()
                     publishProgress()
@@ -333,6 +303,45 @@ class BackupEngine private constructor(
         }
     }
 
+    private enum class UploadResult(val status: String?) {
+        STORED("UPLOADED"), QUEUED("SERVER_QUEUED"), FAILED(null)
+    }
+
+    // null이면 이 URI에 한정된 실패라서 같은 해시의 다른 사본으로 계속할 수 있다.
+    private suspend fun uploadCopy(api: HomePhotoApi, item: LocalAsset, onBytes: (Long) -> Unit): UploadResult? {
+        var tryAnotherCopy = false
+        val reason = try {
+            val response = uploadWithRetry(api, item, onBytes)
+            coroutineContext.ensureActive()
+            when (response.code()) {
+                201, 409 -> return UploadResult.STORED
+                202 -> return UploadResult.QUEUED
+                507 -> throw ServerStorageWait("서버 공간 확보 대기 중입니다. 공간이 확보되면 자동으로 다시 시도합니다.")
+                400 -> {
+                    val message = "해시 재계산 예정 — " + serverErrorMessage(response)
+                    db.requireRehash(item.uri, message)
+                    recordFailure(item.displayName, "업로드", message)
+                    return null
+                }
+                else -> {
+                    tryAnotherCopy = response.code() == 415
+                    serverErrorMessage(response)
+                }
+            }
+        } catch (e: ServerStorageWait) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            tryAnotherCopy = e is FileNotFoundException || e is SecurityException
+            "${e.toFriendlyMessage()} (${e.message?.take(200) ?: e.javaClass.simpleName})"
+        }
+        db.updateStatus(item.uri, if (item.status == "RESTORE") "RESTORE" else "FAILED", reason)
+        recordFailure(item.displayName, "업로드", reason)
+        return if (tryAnotherCopy) null else UploadResult.FAILED
+    }
+
     /** 순간적인 Wi-Fi 끊김(connect timeout 등)은 짧게 기다렸다 최대 3회 재시도한다. */
     private suspend fun uploadWithRetry(
         api: com.chochocho.homephotoclient.data.HomePhotoApi,
@@ -356,6 +365,8 @@ class BackupEngine private constructor(
                     hash = item.hash!!.toRequestBody(TEXT),
                     fileMtime = item.mtime?.toString()?.toRequestBody(TEXT),
                 )
+            } catch (e: FileNotFoundException) {
+                throw e
             } catch (e: IOException) {
                 lastError = e
                 if (attempt < MAX_UPLOAD_ATTEMPTS - 1) kotlinx.coroutines.delay(2000L * (attempt + 1))
@@ -425,6 +436,6 @@ private class ContentUriRequestBody(
                 sink.write(buffer, 0, read)
                 onBytes(read.toLong())
             }
-        } ?: throw IOException("cannot open $uri")
+        } ?: throw FileNotFoundException("cannot open $uri")
     }
 }
